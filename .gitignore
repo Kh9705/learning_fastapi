@@ -1,0 +1,9 @@
+# Virtual environment folder (matches standard naming)
+venv/
+.venv/
+env/
+
+# Python bytecode/cache files
+__pycache__/
+*.py[cod]
+*$py.class
