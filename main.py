@@ -1,192 +1,165 @@
-from fastapi import FastAPI,Path,HTTPException,Query
-import json
+from fastapi import FastAPI, Path, HTTPException, Depends,Request
+from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+import jwt
+from security import SECRET_KEY, ALGORITHM
+from sqlalchemy.orm import Session
+from database import SessionLocal 
+from model import PatientDB, UserDB
+from schemas import PatientCreate, PatientUpdate, PatientOut, UserCreate, Token
+from security import hash_password, verify_password, create_access_token
+from typing import Optional
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel,Field,computed_field
-from typing import Annotated,Literal,Optional
-app= FastAPI()
 
 
 
-class Patient(BaseModel):
-    id: Annotated[str,Field(...,description="ID OF THE PATIENT",example=['POO1'])]
-
-    name:Annotated[str,Field(...,description="Name of the patient")]
-    city:Annotated[str,Field(...,description="City where you live in")]
-    age:Annotated[int,Field(...,gt=0,lt=120,description="Age of the patient")]
-    gender:Annotated[Literal['male','female','others'],Field(...,description="Gender of the patient")]
-    height:Annotated[float,Field(...,gt=0,description="Height of the patient in mtrs")]
-    weight:Annotated[float,Field(...,gt=0,description="Weight of the patient in kgs")]
-
-    @computed_field
-    @property
-    def bmi(self)->float:
-        return round(self.weight/(self.height**2),2)
-
-    @computed_field
-    @property
-
-    def verdict(self)->str:
-        if self.bmi<18.5 :
-            return 'Under-weight'
-        elif self.bmi<25:
-            return 'Normal'
-        elif self.bmi<30:
-            return 'Overweight'
-        else:
-            return 'Obese'
+app = FastAPI()
 
 
-class PatientUpdate(BaseModel):
-    name: Annotated[Optional[str], Field(default=None)]
-    city: Annotated[Optional[str], Field(default=None)]
-    age: Annotated[Optional[int], Field(default=None, gt=0)]
-    gender: Annotated[Optional[Literal['male', 'female']], Field(default=None)]
-    height: Annotated[Optional[float], Field(default=None, gt=0)]
-    weight: Annotated[Optional[float], Field(default=None, gt=0)]
+@app.exception_handler(HTTPException)
 
+def global_http_exception_handler(request:Request, exc:HTTPException):
 
-# dictionary
-def load_data():
-    with open("patients.json","r") as f:
-        data= json.load(f)
-    
-    return data
-
-#to json
-def save_data(data):
-
-    with open('patients.json','w')as f:
-        json.dump(data,f)
-    
-
-@app.get("/")
-
-def hello():
-    return {'message':'Patient Management System'}
-
-@app.get("/about")
-
-def about():
-    return {'message':'A fully functional API to manage patient records'}
-
-
-
-
-@app.get("/view")
-
-def v():
-    data= load_data()
-
-    return data
-
-
-
-@app.get("/patient/{patient_id}")
-
-def p(patient_id: str=Path(...,description='ID of patient in DB',example='P001')):
-
-    data= load_data()
-
-    if patient_id in data:
-        return data[patient_id]
-    
-    raise HTTPException(status_code=404,detail='Patient not found')
-
-@app.get("/sort")
-def sort(
-    sort_by: str = Query(..., description='Sort by: height, weight, bmi'),
-    order: str = Query('asc', description='asc or desc')
-):
-
-    allowed_fields = ['height', 'weight', 'bmi']
-    allowed_order = ['asc', 'desc']
-
-    if sort_by not in allowed_fields:
-        raise HTTPException(
-            status_code=404,
-            detail=f'Select only these {allowed_fields}'
-        )
-
-    if order not in allowed_order:
-        raise HTTPException(
-            status_code=404,
-            detail=f'Select only these {allowed_order}'
-        )
-
-    data = load_data()
-
-    rev = True if order == 'desc' else False
-
-    sort_data = sorted(
-        data.values(),
-        key=lambda x: x.get(sort_by),
-        reverse=rev
+    return JSONResponse(
+        status_code= exc.status_code,
+        content={
+            "success":False,
+            "status_code": exc.status_code,
+            "error_message":exc.detail,
+            "route":request.url.path
+        }
     )
+# Database session manage karne ke liye dependency
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
-    return sort_data
+# Swagger UI mein Authorize lock button lane aur endpoint batane ke liye contract
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
+
+# Protected routes ka main Bouncer - Yeh token read karke pura User object return karta hai
+def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)):
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise HTTPException(status_code=401, detail="Invalid token")
+    except jwt.ExpiredSignatureError:
+        # Revision Note: status_code hamesha lowercase mein hota hai (STATUS_CODE galat tha)
+        raise HTTPException(status_code=401, detail="Token has expired! Please login again")
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=401, detail="Invalid or fake token")
     
-
-
-@app.post("/create")
-
-def create_patient(patient: Patient):
-
-    #load existing data
-    data= load_data()
-
-    #check if the patient already exist we will raise error
-    if patient.id in data:
-        raise HTTPException(status_code= 400,detail='Patient already exist')
+    user = db.query(UserDB).filter(UserDB.username == username).first()
+    if user is None:
+        raise HTTPException(status_code=401, detail="User not found")
     
-    #new patient add to dataset
-    data[patient.id]= patient.model_dump(exclude=['id'])  #convert json to dictionary
+    return user
 
-    #save into json file
+@app.post("/create", status_code=201)
+def create_patient(patient: PatientCreate, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    existing = db.query(PatientDB).filter(PatientDB.id == patient.id).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Patient already exist")
+    
+    # Naye patient ko current logged-in user ki ID (owner_id) ke sath tag karke save kar rahe hain
+    new_patient = PatientDB(**patient.model_dump(), owner_id=current_user.id)
+    db.add(new_patient)
+    db.commit()
+    return {"message": "Patient created successfully"}
 
-    save_data(data)
-
-
-    return JSONResponse(status_code=201,content={'message':'patient created succesfully'})
+@app.get("/patient/{patient_id}", response_model=PatientOut)
+def get_patient(patient_id: str = Path(...), db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    # Security Rule: Sirf wahi patient dikhao jo is logged-in doctor (owner_id) ka hai
+    patient = db.query(PatientDB).filter(PatientDB.id == patient_id, PatientDB.owner_id == current_user.id).first()
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient not found or unauthorized")
+    
+    return patient
 
 @app.put("/edit/{patient_id}")
-
-def  update_patient(patient_id:str,patient_update: PatientUpdate):
-
-    data= load_data()
-
-    if patient_id not in data:
-        raise HTTPException(status_code=404,detail='Patient not found')
+def update_patient(patient_id: str, patient_update: PatientUpdate, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    # 1. Pehle sirf Query binao (abhi .first() mat lagao) aur check karo ki owner_id match ho
+    query = db.query(PatientDB).filter(PatientDB.id == patient_id, PatientDB.owner_id == current_user.id)
     
-    existing_patient_info= data[patient_id]
-
-    updated_patient_info= patient_update.model_dump(exclude_unset=True)
-
-    for key,value in updated_patient_info.items():
-        existing_patient_info[key]= value
-
-    existing_patient_info['id']= patient_id
-    patient_pydantic_object=Patient(**existing_patient_info)
-
-    existing_patient_info=patient_pydantic_object.model_dump(exclude='id')
-
-    data[patient_id]= existing_patient_info
-
-    save_data(data)
+    # 2. Check karo ki patient exist karta hai ya nahi aur authorized hai ya nahi
+    if not query.first():
+        raise HTTPException(status_code=404, detail="Patient Not Found or unauthorized")
     
-    return JSONResponse(status_code=200,content={'message':'Patient updated successfully'})
- 
+    # 3. Dictionary banao
+    update_data = patient_update.model_dump(exclude_unset=True)
+    
+    # 4. QUERY par update function call karo, patient object par nahi!
+    query.update(update_data)
+
+    # 5. Save kar do
+    db.commit()
+    
+    return {"message": "Patient Updated successfully"}
 
 @app.delete("/delete/{patient_id}")
-
-def delete_patient(patient_id:str):
+def delete_patient(patient_id: str, db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user)):
+    # Security Rule: Doctor sirf apne hi patient ko delete kar sakta hai
+    patient = db.query(PatientDB).filter(PatientDB.id == patient_id, PatientDB.owner_id == current_user.id).first()
+    if not patient:
+        raise HTTPException(status_code=404, detail="Patient Not Found or unauthorized")
     
-    data= load_data()
+    db.delete(patient)
+    db.commit()
 
-    if patient_id not in data:
-        raise HTTPException(status_code=404,detail='Patient not found')
+@app.get("/view")
+def view_patients(db: Session = Depends(get_db), current_user: UserDB = Depends(get_current_user),city: Optional[str]=None,min_age:Optional[int]=None,sort_by:Optional[str]=None,skip:int=0,limit:int=10):
+    # Data Isolation: Purani list ki jagah ab filter laga kar sirf current doctor ke patients return honge
+    query= db.query(PatientDB).filter(PatientDB.owner_id == current_user.id)
+
+    if city:
+        query= query.filter(PatientDB.city==city)
     
-    del data[patient_id]
+    if min_age:
+        query= query.filter(PatientDB.age>=min_age)
 
-    save_data(data)
+    
+    if sort_by=="age":
+        query= query.order_by(PatientDB.age.asc())
+    elif sort_by=="name":
+        query= query.order_by(PatientDB.name.asc())
 
-    return JSONResponse(status_code=200,content={'message':'Patient Deleted'})
+    if limit==0:
+        return query.all()
+    
+
+    query= query.offset(skip).limit(limit)
+
+    return query.all()
+
+
+@app.post("/register", status_code=201)
+def register_user(user: UserCreate, db: Session = Depends(get_db)):
+    existing_user = db.query(UserDB).filter(UserDB.username == user.username).first()
+    if existing_user:
+        # Revision Note: FastAPI error context mein 'detail' key use karta hai, 'details' nahi
+        raise HTTPException(status_code=400, detail="UserName already registered")
+    
+    hashed_pwd = hash_password(user.password)
+    new_user = UserDB(username=user.username, hashed_password=hashed_pwd)
+    db.add(new_user)
+    db.commit()
+    return {"message": "User registered successfully"}
+
+@app.post("/login", response_model=Token)
+def login(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    # OAuth2PasswordRequestForm ke wajah se ab data JSON nahi, Form Data format mein accept hoga
+    db_user = db.query(UserDB).filter(UserDB.username == form_data.username).first()
+    
+    if not db_user:
+        raise HTTPException(status_code=400, detail="Invalid username or password")
+    
+    if not verify_password(form_data.password, db_user.hashed_password):
+        raise HTTPException(status_code=400, detail="Invalid username or password")
+    
+    access_token = create_access_token(data={"sub": db_user.username})
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
